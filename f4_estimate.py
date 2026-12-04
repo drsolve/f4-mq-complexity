@@ -1412,10 +1412,22 @@ def main():
     if "square slice" in report["reduction"]:
         print("Square-core pricing assumes one successful specialization of the surplus variables.")
     print("Lower and Upper refer to F4 matrix column counts. The Lower estimate gives no lower bound on attack complexity.")
-    print("Eq.    F4 (Lower)    F4 (Upper)    k_out    [log2 gate equivalents]")
+    method_names = {
+        "5.1": "Square F4",
+        "5.2": "Hybrid F4",
+        "5.3": "Shared-trace F4",
+        "5.4": "Partitioned F4",
+    }
+
+    def method_label(row):
+        eq = row["equation"]
+        return f"{method_names[eq]} ({eq})"
+
+    print(f"{'Method':22} {'F4 (Lower)':>11} {'F4 (Upper)':>12} {'k_out':>8}"
+          "    [log2 gate equivalents]")
 
     def show(row):
-        print(f"{row['equation']:5} {row['log2_lower_gate_equivalents']:11.4f}"
+        print(f"{method_label(row):22} {row['log2_lower_gate_equivalents']:11.4f}"
               f" {row['log2_upper_gate_equivalents']:12.4f} {row['k_out']:8d}")
         if "partition" in row:
             print(f"       a={row['partition']}  b={row['linearizations']}"
@@ -1431,7 +1443,7 @@ def main():
         print(f"Skipped {candidate}: {reason}.")
     if not args.paper_only:
         best = report["best"]
-        print(f"Lowest Upper estimate among explored routes: ({best['equation']}), "
+        print(f"Lowest Upper estimate among explored routes: {method_label(best)}, "
               f"2^{best['log2_upper_gate_equivalents']:.4f} gate equivalents "
               f"(2^{best['log2_upper_field_ops']:.4f} field operations).")
 
