@@ -1,6 +1,8 @@
 """Standalone F4 matrix-cost estimator (paper equations 5.1 through 5.4).
 
-Run python3 f4_estimate.py q n0 s0 omega [--paper-only | --generic].
+Run python3 f4_estimate.py n0 [s0 [q [omega]]] [--paper-only | --generic].
+Omitted arguments default to s0=n0, q=256 and omega=2.81.
+Run without arguments to show this help.
 estimate(q, n0, s0, omega) also returns the application-table row as survey_best.
 At 2.25 and 2.37 we use the appendix choices; other exponents reprice the
 main-table choices. Lower and Upper refer to F4 matrix column counts. The Lower estimate gives no lower bound on attack complexity.
@@ -1375,16 +1377,28 @@ def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("q", type=int, help="finite field order")
-    parser.add_argument("n0", type=int, help="number of public affine variables")
-    parser.add_argument("s0", type=int, help="number of public quadratic equations")
-    parser.add_argument("omega", type=float, help="linear algebra exponent in [2, 3]")
+    parser.add_argument("n0", type=int, nargs="?", help="number of public affine variables")
+    parser.add_argument("s0", type=int, nargs="?",
+                        help="number of public quadratic equations (default: n0)")
+    parser.add_argument("q", type=int, nargs="?", help="finite field order (default: 256)")
+    parser.add_argument("omega", type=float, nargs="?",
+                        help="linear algebra exponent in [2, 3] (default: 2.81)")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--generic", action="store_true",
                         help="use generic slicing even when dimensions match a survey preset")
     scope.add_argument("--paper-only", action="store_true",
                        help="price the application-table route for these dimensions")
     args = parser.parse_args()
+    if args.n0 is None:
+        parser.print_help()
+        return
+    defaults = []
+    for name, value in (("s0", args.n0), ("q", 256), ("omega", 2.81)):
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+            defaults.append(f"{name}={value}")
+    if defaults:
+        print("Using defaults: " + ", ".join(defaults), flush=True)
     try:
         report = estimate(args.q, args.n0, args.s0, args.omega, generic=args.generic,
                           paper_only=args.paper_only)
