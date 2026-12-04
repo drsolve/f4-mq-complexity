@@ -4,9 +4,18 @@ This repository accompanies *On the Complexity of the F4 Algorithm for MQ System
 
 ## Estimate a parameter set
 
-Run the estimator with Python 3 from the repository root. It requires only the standard library. The four arguments are the number of public variables, the number of public equations, the field order, and the matrix multiplication exponent, in that order.
+Run the estimator with Python 3 from the repository root. It requires only the standard library. The four positional arguments, in order, are:
 
-For the uov-Ip parameters, run
+1. `n0`: number of variables.
+2. `s0`: number of quadratic equations.
+3. `q`: finite field order.
+4. `omega`: matrix multiplication exponent.
+
+```sh
+python3 f4_estimate.py n0 s0 q omega
+```
+
+For example, the uov-Ip parameters have 119 variables and 45 equations over $\mathbb F_{256}$. Using `omega=2.81`, run:
 
 ```sh
 python3 f4_estimate.py 119 45 256 2.81
