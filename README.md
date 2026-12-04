@@ -4,22 +4,12 @@ This repository accompanies *On the Complexity of the F4 Algorithm for MQ System
 
 ## Estimate a parameter set
 
-Run the estimator with Python 3 from the repository root. It requires only the standard library. The arguments are the number of public variables, the number of public equations, the field order, and the matrix multiplication exponent, in that order:
-
-```sh
-python3 f4_estimate.py                      # show help
-python3 f4_estimate.py 45                   # s0=45, q=256, omega=2.81
-python3 f4_estimate.py 119 45               # q=256, omega=2.81
-python3 f4_estimate.py 119 45 256           # omega=2.81
-python3 f4_estimate.py 119 45 256 2.81      # all parameters explicit
-```
-
-Omitted values are printed before the estimate. The Python API remains `estimate(q, n0, s0, omega)`.
+Run the estimator with Python 3 from the repository root. It requires only the standard library. The four arguments are the number of public variables, the number of public equations, the field order, and the matrix multiplication exponent, in that order.
 
 For the uov-Ip parameters, run
 
 ```sh
-python3 f4_estimate.py 119 45 256 2.81 --paper-only
+python3 f4_estimate.py 119 45 256 2.81
 ```
 
 The Thomae–Wolf reduction gives a square core of 44 equations in 44 variables over $\mathbb F_{256}$. With no outer guesses, the estimator gives the following costs for homogeneous learning and affine replay under the paper’s model assumptions.
