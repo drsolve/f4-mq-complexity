@@ -226,7 +226,10 @@ class LayerBounds:
         # leaves the remaining degree in x_1 for the smallest possible code.
         mask = (1 << self.bits) - 1
         prefix, remaining, successor = 0, degree, None
-        for unit in reversed(self.units[1:]):
+        # Higher zero digits cannot improve the successor beyond the first
+        # zero digit above the threshold. Keep that digit for a possible carry.
+        highest = (threshold.bit_length() - 1) // self.bits
+        for unit in reversed(self.units[1:min(self.r, highest + 2)]):
             digit = (threshold // unit) & mask
             if digit < remaining:
                 successor = prefix + (digit+1)*unit + remaining-digit-1
@@ -435,19 +438,25 @@ def prefix_batch(r, s, d, mass, prefixes, rank):
             mass.row_length(d), weight)
 
 
+def completion_budgets(r, s, mass):
+    """Yield the terminal envelope, then one returning envelope at a time."""
+    layers = LayerBounds(r, s)
+    regularity = mass.regularity
+    degrees = [(regularity+1, False)] + [(d, True) for d in range(1, regularity+1)]
+    for d, new_pairs in degrees:
+        counts = layers.layer_counts(d, new_pairs)
+        weight = sum(mass.layer(b, columns, regularity, H(r, s, b))
+                     for b, (columns, _) in enumerate(counts))
+        yield d, sum(c for c, _ in counts), weight
+
+
 def round_budgets(r, s):
     if s > N(r, 2):
         raise ValueError("the table assumes independent quadratic input pivots")
     mass = ReducerMass(r, s)
     regularity = mass.regularity
-    layers = LayerBounds(r, s) if r < s else None
+    completed = completion_budgets(r, s, mass) if r < s else None
     prefixes = prefix_counts(r, s, regularity+1)
-
-    def after_completion(d, new_pairs):
-        counts = layers.layer_counts(d, new_pairs)
-        weight = sum(mass.layer(b, columns, regularity, H(r, s, b))
-                     for b, (columns, _) in enumerate(counts))
-        return sum(c for c, _ in counts), weight
 
     phases, returns = [], []
     for d in range(3, regularity+2):
@@ -455,16 +464,15 @@ def round_budgets(r, s):
             rank = mass.generators[d] if r == s or d < regularity else None
             row = prefix_batch(r, s, d, mass, prefixes, rank)
         else:
-            width, weight = after_completion(d, False)
+            _, width, weight = next(completed)
             length = mass.row_length(d)
             pairs = pair_row_budgets(r, s, d-1)[1] // 2
             residual = mass.standard[d]
             row = (width, width, pairs, residual, residual, length, weight)
         assert row[6] <= row[1] * row[5]
         phases.append(row)
-    if layers:
-        for d in range(1, regularity+1):
-            width, weight = after_completion(d, True)
+    if completed is not None:
+        for d, width, weight in completed:
             length = mass.row_length(d)
             assert weight <= width * length
             returns.append((width, H(r, s, d-1), mass.standard[d], length, weight))
@@ -554,50 +562,81 @@ class Fall(NamedTuple):
     heads: int
 
 
-def cone_masses(r, s, d, caps, endpoints):
-    """Sum old row lengths over precisely the old positions of the envelope.
-
-    A canonical multiple of a degree-p head with maxvar j uses only
-    x_j,...,x_r in its cofactor. Above j its possible prefixes therefore
-    depend just on p and j. At the boundary suffix, the grevlex cut keeps
-    an initial interval of the ascending head ranks in this class.
-    """
-    result = [[0, 0] for _ in range(d+1)]
-    for p in range(2, d+1):
-        offset = sum(profile(r, s)[:p+1])
+@lru_cache(maxsize=32)
+def cone_classes(r, s):
+    """Generator counts and row-length sums, grouped by largest variable."""
+    classes = [[] for _ in range(r+1)]
+    hilbert = profile(r, s)
+    cumulative = tuple(accumulate(hilbert))
+    for p in range(2, len(hilbert)+1):
+        offset = cumulative[min(p, len(hilbert)-1)]
         for j in range(r, 0, -1):
             survive = H(j, s, p)
             g = max(0, H(j, s, p-1)-survive)
-            if not g:
-                continue
-            group_mass = g*offset + g*(g+1)//2
-            counts = [int(p <= t <= caps[j-1]) for t in range(d+1)]
-            partial = {j: tuple(accumulate(counts))}
-            for i in range(j+1, r):
-                counts = [v if t <= caps[i-1] else 0 for t, v in enumerate(partial[i-1])]
-                partial[i] = tuple(accumulate(counts))
-            for b in range(p, d+1):
-                exp = endpoints[b]
-                if exp is None:
-                    continue
-                remaining, full, cut = b, 0, 0
-                for i in range(r, j, -1):
-                    if remaining > caps[i-1]:
-                        break
-                    remaining -= exp[i-1]
-                    if remaining:
-                        full += partial[i-1][remaining-1]
+            if g:
+                mass = g*offset + g*(g+1)//2
+                classes[j].append((p, survive, g, offset, mass))
+                offset += g
+    return tuple(tuple(group) for group in classes)
+
+
+def cone_masses(r, s, d, caps, endpoints):
+    """Count all canonical reducer cones in one weighted prefix recurrence.
+
+    A degree-p head with largest variable j starts a cone with cofactors
+    in x_j,...,x_r. At prefix j it contributes g heads at every degree >=p,
+    with total row-length weight g*offset + g*(g+1)/2. Existing cones extend
+    by a prefix sum when adding x_j. Linearity lets us merge all cones
+    before extending them, rather than build a table for each (p,j).
+
+    At the endpoint boundary, whole earlier prefixes use the merged table;
+    only the partial generator class still needs its standard-monomial rank.
+    """
+    result = [[0, 0] for _ in range(d+1)]
+    needed = [(b, exp) for b, exp in enumerate(endpoints) if exp is not None]
+    if not needed:
+        return result
+    maximum = max(b for b, _ in needed)
+    classes = cone_classes(r, s)
+    zero = (0,) * (maximum+1)
+    counts, masses = zero, zero
+    partial_counts, partial_masses = [zero], [zero]
+    for j in range(1, r):
+        new_counts, new_masses = [0]*(maximum+1), [0]*(maximum+1)
+        for p, _, g, _, mass in classes[j]:
+            if p <= maximum:
+                new_counts[p] += g
+                new_masses[p] += mass
+        added_counts = tuple(accumulate(new_counts))
+        added_masses = tuple(accumulate(new_masses))
+        counts = tuple(old+new if t <= caps[j-1] else 0
+                       for t, (old, new) in enumerate(zip(accumulate(counts), added_counts)))
+        masses = tuple(old+new if t <= caps[j-1] else 0
+                       for t, (old, new) in enumerate(zip(accumulate(masses), added_masses)))
+        partial_counts.append(tuple(accumulate(counts)))
+        partial_masses.append(tuple(accumulate(masses)))
+    for b, exp in needed:
+        remaining = b
+        count = weight = 0
+        for j in range(r, 0, -1):
+            if remaining > caps[j-1]:
+                break
+            for p, survive, g, offset, _ in classes[j]:
+                if p > remaining:
+                    break
+                shift = remaining-p+1
+                if shift > exp[j-1]:
+                    cut = g
                 else:
-                    if p <= remaining <= caps[j-1]:
-                        shift = remaining-p+1  # q_j plus the x_j in the head
-                        if shift > exp[j-1]:
-                            cut = g
-                        else:
-                            threshold = exp[:j-1] + (exp[j-1]-shift,)
-                            cut = max(0, standards_below(j, s, p-1, threshold)-survive)
-                result[b][0] += full*g + cut
-                result[b][1] += full*group_mass + cut*offset + cut*(cut+1)//2
-            offset += g
+                    threshold = exp[:j-1] + (exp[j-1]-shift,)
+                    cut = max(0, standards_below(j, s, p-1, threshold)-survive)
+                count += cut
+                weight += cut*offset + cut*(cut+1)//2
+            remaining -= exp[j-1]
+            if remaining:
+                count += partial_counts[j-1][remaining-1]
+                weight += partial_masses[j-1][remaining-1]
+        result[b] = [count, weight]
     return result
 
 
@@ -735,12 +774,15 @@ class PrefixUpdates:
         # Unrestricted incoming state before x_1 has no old reducer.
         def step(state, j, cap):
             partial = list(accumulate(state))
-            return [partial[min(t, len(partial) - 1)] + extra
-                    for t, extra in zip(self.entries[j][:cap + 1], additions[j])]
+            # Entries are at most d. Pad the constant suffix once instead of
+            # clipping every lookup in every multiplier state.
+            partial.extend([partial[-1]] * (d + 1 - len(partial)))
+            return [partial[t] + extra for t, extra in transitions[j][:cap + 1]]
 
         additions = [()] + [
             [self.head_mass(j, t, entry, d) for t, entry in enumerate(self.entries[j][:d + 1])]
             for j in range(1, r)]
+        transitions = [()] + [tuple(zip(self.entries[j], additions[j])) for j in range(1, r)]
         # The final layer sum is an affine functional of the prefix state.
         terminal = [0] * (d + 1)
         constant = 0
@@ -777,8 +819,13 @@ class PrefixUpdates:
         work = 0
         groups = []
         counted_pairs = 0
-        for j in range(1, r + 1):
-            heads = max(0, H(j, self.s, d - 2) - H(j, self.s, d - 1))
+        head_counts = [0] + [max(0, H(j, self.s, d-2) - H(j, self.s, d-1))
+                             for j in range(1, r+1)]
+        last = max((j for j in range(1, r+1) if head_counts[j]), default=1)
+        # The reverse functional already includes all later variables. Once
+        # the last pair source is priced, further forward states are unused.
+        for j in range(1, last + 1):
+            heads = head_counts[j]
             if heads and switched:
                 coefficients, offset = suffix[j]
                 weights = [min(assembly, evaluate(v, coefficients, offset)) for v in switched]
@@ -786,7 +833,7 @@ class PrefixUpdates:
                 if retained is not None:
                     groups.extend((weight, heads) for weight in weights)
                 counted_pairs += heads * len(switched)
-            if j < r:
+            if j < last:
                 cutoff = self.cutoffs[j]
                 switched = [step(v, j, min(d, cutoff + 1)) for v in [*switched, low]]
                 low = step(low, j, min(d, cutoff))
@@ -827,22 +874,47 @@ def standard_detail(row, omega, prices=(1, 2)):
     return batch_detail((row, mass + pairs * length + 2 * updates, updates), omega, prices)
 
 
-def assignment(r, s, exponents, *, details=False, prices=(1, 2)):
-    """General and generic one-guess prices, before charging the guesses."""
+@lru_cache(maxsize=32)
+def assignment_budgets(r, s):
+    """Cache integer matrix budgets independently of exponents and prices.
+
+    Keep only the resulting rows, not the temporary prefix/state objects.
+    A bounded cache also permits reuse when printing route diagnostics.
+    """
     if not (1 <= r <= s <= N(r, 2)):
         raise ValueError("expected r <= s independent quadratic highest parts")
     budget = PrefixUpdates(r, s)
     regularity = budget.maximum - 1
+    stop = budget.maximum if r == s else regularity
+    batches = tuple(budget.opening_detail(d, budget.mass.generators[d] if r == s or d < regularity else None)
+                    for d in range(3, stop + 1))
+    phases, returns = round_budgets(r, s) if r < s else ((), ())
+    first, exact_returns = [], []
+    if s == r + 1:
+        h = profile(r, s)
+        D = len(h) - 1
+        fall = s - D + 1
+        first = list(batches[:-1])
+        for d in range(max(3, regularity), fall + 1):
+            z = budget.mass.generators[d] + (h[D] if d == fall else 0)
+            first.append(budget.opening_detail(d, z))
+        for e in range(D, 0, -1):
+            live = comb(s, e - 1)
+            c, b, p, v, _, length, mass = compressed_return(r, s, Fall(fall, live, e, h[e]))
+            assert c - b == v == live and p == r * h[e]
+            exact_returns.append((c, b, p, v, h[e - 1], length, mass))
+    return regularity, stop, batches, tuple(phases), tuple(returns), tuple(first), tuple(exact_returns)
+
+
+def assignment(r, s, exponents, *, details=False, prices=(1, 2), diagnostics=None):
+    """General and generic one-guess prices, before charging the guesses."""
+    regularity, stop, batches, phases, returns, first, exact_returns = assignment_budgets(r, s)
     initial = [(lg(prices[0]) + lg(s * comb(r + 2, 2)) + (w - 2) * lg(min(s, N(r, 2))), 0)
                for w in exponents]
     generic = None
-    stop = budget.maximum if r == s else regularity
-    batches = [budget.opening_detail(d, budget.mass.generators[d] if r == s or d < regularity else None)
-               for d in range(3, stop + 1)]
     terms = [[start, *(batch_detail(batch, w, prices) for batch in batches)]
              for start, w in zip(initial, exponents)]
     if r < s:
-        phases, returns = round_budgets(r, s)
         for w, values in zip(exponents, terms):
             tail = phases[-1]
             if tail[2]:
@@ -858,39 +930,122 @@ def assignment(r, s, exponents, *, details=False, prices=(1, 2)):
         h = profile(r, s)
         D = len(h) - 1
         fall = s - D + 1
-        first = list(batches[:-1])
-        for d in range(max(3, regularity), fall + 1):
-            z = budget.mass.generators[d] + (h[D] if d == fall else 0)
-            first.append(budget.opening_detail(d, z))
-        exact_returns = []
-        for e in range(D, 0, -1):
-            live = comb(s, e - 1)
-            c, b, p, v, _, length, mass = compressed_return(r, s, Fall(fall, live, e, h[e]))
-            assert c - b == v == live and p == r * h[e]
-            exact_returns.append((c, b, p, v, h[e - 1], length, mass))
         generic = [summarize([start, *(batch_detail(batch, w, prices) for batch in first),
                               *(standard_detail(row, w, prices) for row in exact_returns)])
                    for start, w in zip(initial, exponents)]
+    if diagnostics is not None:
+        w = exponents[0]
+        diagnostics.append(matrix_record("input", 2, comb(r+2, 2), 0, s, initial[0][0]))
+        if generic is not None:
+            for d, batch in zip(range(3, fall+1), first):
+                diagnostics.append(batch_record("opening", d, batch, w, prices))
+            for e, row in zip(range(D, 0, -1), exact_returns):
+                diagnostics.append(row_record("return", e+1, row, w, prices))
+        else:
+            for d, batch in zip(range(3, stop+1), batches):
+                diagnostics.append(batch_record("opening", d, batch, w, prices))
+            if r < s:
+                diagnostics.append(row_record("terminal", regularity+1, phases[-1], w, prices))
+                for d, (c, h, v, length, mass) in enumerate(returns, 1):
+                    # This is a pooled witness allowance, not a single matrix.
+                    cost = return_cost(c, r, h, v, length, mass, w, prices=prices)
+                    diagnostics.append(matrix_record("return pool", d, c, c, r*h, cost, pooled=True))
     return [summarize(values) for values in terms], generic
+
+
+def assignment_price_terms(r, s, exponents):
+    """Stream exactly the branch used by hybrid, without constructing other branches.
+
+    Each yield is one nonnegative model contribution, expressed in log2 for
+    each exponent. No partial result is stored in the complete-budget cache.
+    """
+    if not (1 <= r < s <= N(r, 2)):
+        raise ValueError("expected an overdetermined residual with independent highest parts")
+    yield tuple(lg(s * comb(r+2, 2)) + (w-2)*lg(min(s, N(r, 2))) for w in exponents)
+    budget = PrefixUpdates(r, s)
+    regularity = budget.maximum - 1
+    if s == r+1:
+        h = profile(r, s)
+        D = len(h)-1
+        fall = s-D+1
+        for d in range(3, fall+1):
+            rank = budget.mass.generators[d] + (h[D] if d == fall else 0)
+            batch = budget.opening_detail(d, rank)
+            yield tuple(batch_detail(batch, w)[0] for w in exponents)
+        for e in range(D, 0, -1):
+            live = comb(s, e-1)
+            c, b, p, v, _, length, mass = compressed_return(r, s, Fall(fall, live, e, h[e]))
+            row = c, b, p, v, h[e-1], length, mass
+            yield tuple(standard_detail(row, w)[0] for w in exponents)
+    else:
+        for d in range(3, regularity+1):
+            rank = budget.mass.generators[d] if d < regularity else None
+            batch = budget.opening_detail(d, rank)
+            yield tuple(batch_detail(batch, w)[0] for w in exponents)
+        for d, width, weight in completion_budgets(r, s, budget.mass):
+            length = budget.mass.row_length(d)
+            residual = budget.mass.standard[d]
+            if d == regularity+1:
+                pairs = pair_row_budgets(r, s, d-1)[1] // 2
+                if pairs:
+                    row = width, width, pairs, residual, residual, length, weight
+                    yield tuple(standard_detail(row, w)[0] for w in exponents)
+            else:
+                yield tuple(return_cost(width, r, H(r, s, d-1), residual, length, weight, w)
+                            for w in exponents)
+
+
+def bounded_assignment(r, s, exponents, limits):
+    """Complete prices or None for candidates whose accumulated price exceeds a limit.
+
+    Pruning uses only contributions to the Upper model, never the reported
+    Lower scenario. A small slack protects close floating-point comparisons.
+    Final sums keep the original term order and summation convention.
+    """
+    terms = [[] for _ in exponents]
+    active = [True] * len(exponents)
+    totals = [None] * len(exponents)
+    for prices in assignment_price_terms(r, s, exponents):
+        for i, price in enumerate(prices):
+            if active[i]:
+                terms[i].append(price)
+                total = logsum(terms[i])
+                if total > limits[i] + 1e-10:
+                    active[i] = False
+                else:
+                    totals[i] = total
+        if not any(active):
+            return [None] * len(exponents)
+    return [total if live else None for total, live in zip(totals, active)]
 
 
 @lru_cache(None)
 def hybrid(s, q, exponents):
-    best = [(float('inf'), 0) for _ in exponents]
-    for k in range(s):
+    best = [(logsum(square_prices(s, w)), 0) for w in exponents]
+    admissible_guesses = [k for k in range(s) if s <= N(s-k, 2)]
+    # The Hilbert peak only orders the search; it is NOT a pruning bound.
+    # An early promising candidate makes the exact partial-sum cutoff useful.
+    peaks = {k: lg(max(profile(s-k, s))) for k in admissible_guesses}
+    seeds = sorted({min(admissible_guesses, key=lambda k: (k*lg(q)+w*peaks[k], k))
+                    for w in exponents} - {0})
+    for k in seeds:
+        guesses = k*lg(q)
+        prices = bounded_assignment(s-k, s, exponents, tuple(bits-guesses for bits, _ in best))
+        for i, bits in enumerate(prices):
+            if bits is not None:
+                best[i] = min(best[i], (guesses+bits, k))
+    for k in range(1, s):
         guesses = k * lg(q)
         if guesses >= max(bits for bits, _ in best):
             break
         if s > N(s - k, 2):
             break  # the finite model assumes independent quadratic input pivots
-        if k == 0:
-            best = [(logsum(square_prices(s, w)),0) for w in exponents]
+        if k in seeds:
             continue
-        general, generic = assignment(s - k, s, exponents)
-        for i, bits in enumerate(general):
-            if generic is not None:
-                bits = generic[i]  # Match the one-guess branch used for Lower.
-            best[i] = min(best[i], (guesses + bits, k))
+        prices = bounded_assignment(s-k, s, exponents, tuple(bits-guesses for bits, _ in best))
+        for i, bits in enumerate(prices):
+            if bits is not None:
+                best[i] = min(best[i], (guesses + bits, k))
     return best
 
 
@@ -1102,7 +1257,13 @@ def selected_batch(row, mass, updates, rows):
     return selected, mass + rows * length + 2 * updates, updates
 
 
+@lru_cache(maxsize=16)
 def one_extra_batches(r):
+    """Reusable immutable batches for shared-trace pricing and diagnostics."""
+    return tuple(_one_extra_batches(r))
+
+
+def _one_extra_batches(r):
     """Yield degree, return layer (zero for openings), learning and replay batches."""
     m = r + 1
     h = profile(r, m)
@@ -1209,13 +1370,15 @@ def is_prime_power(q):
     return True
 
 
-def shared_cost(q, r, prime, omega, *, pure=False):
+def shared_cost(q, r, prime, omega, *, pure=False, cost_limit=None):
+    """Complete prices, or None when partial Upper work exceeds cost_limit."""
     s = r + 1
     h = profile(r, s)
     block = min(r, (isqrt(8*s + 1)-1)//2)
     initial = lg(s * comb(r+2, 2)) + (omega-2)*lg(s)
     learn, replay = [[initial], [initial]], [[initial], [initial]]
-    for d, e, full, retained in one_extra_batches(r):
+    batches = one_extra_batches(r) if cost_limit is None else _one_extra_batches(r)
+    for d, e, full, retained in batches:
         pairs, rank = full[0][2], full[0][4]
         if e:
             seeds = max(ceildiv(pairs, min(d, r)), ceildiv((block+1)*h[e], 2))
@@ -1229,6 +1392,10 @@ def shared_cost(q, r, prime, omega, *, pure=False):
             row, work, _ = batch
             terms[0].append(batch_detail(batch, omega)[0])
             terms[1].append(substitute(row, work, forced, rank, width, omega))
+        if cost_limit is not None:
+            subtotal = logsum((logsum(learn[0]), lg(q)+logsum(replay[0])))
+            if subtotal > cost_limit + 1e-10:
+                return None
 
     verify = lg(4*r*r + 4*s*comb(r+2, 2))
     point = [logsum([*terms[:-1], verify]) for terms in learn]
@@ -1241,7 +1408,8 @@ def shared_cost(q, r, prime, omega, *, pure=False):
             for l, a, cost in zip(learn, replay, exceptional)]
 
 
-def partition_prices(q, n, m, a, b, prime, omega, *, shared=False):
+def partition_prices(q, n, m, a, b, prime, omega, *, shared=False, cost_limit=None):
+    """Price a partition; an optional Upper cutoff may reject it with None."""
     assert admissible(n, m, a, b)
     outer, squares, linear = partition_terms(q, m, a, b)
     r = a[0] - b[0]
@@ -1249,7 +1417,9 @@ def partition_prices(q, n, m, a, b, prime, omega, *, shared=False):
     dense = s > N(r, 2)
     if shared:
         assert outer == 1 and r >= 2
-        terminals = shared_cost(q, r, prime, omega, pure=True)
+        terminals = shared_cost(q, r, prime, omega, pure=True, cost_limit=cost_limit)
+        if terminals is None:
+            return None
     elif dense:
         width = comb(r+3, 3)
         pairs = r*comb(r, 2) + r*r
@@ -1260,8 +1430,13 @@ def partition_prices(q, n, m, a, b, prime, omega, *, shared=False):
                         lg(width) + (omega-1)*lg(2*pairs)))
         terminals = [price + outer*lg(q)] * 2
     else:
-        general, one = assignment(r, s, (omega,))
-        full = one[0] if one is not None else general[0]
+        if cost_limit is not None and r < s:
+            full, = bounded_assignment(r, s, (omega,), (cost_limit-outer*lg(q),))
+            if full is None:
+                return None
+        else:
+            general, one = assignment(r, s, (omega,))
+            full = one[0] if one is not None else general[0]
         terminals = [outer*lg(q)+v for v in (full, narrow_residual(r,s,prime,omega))]
     costs = []
     for narrow, terminal in zip((False, True), terminals):
@@ -1337,7 +1512,13 @@ def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
         record(eq, core_price(k, shared), k, paper=True, core=core)
 
     def add_partition(a, b, *, paper=False, shared=False):
-        prices, k, residual, dense = partition_prices(q,n0,s0,a,b,prime,omega,shared=shared)
+        # Preserve the best of each reported method, not just the global best.
+        incumbent = methods.get("5.4")
+        limit = incumbent["log2_upper_field_ops"] if incumbent and not paper else None
+        result = partition_prices(q,n0,s0,a,b,prime,omega,shared=shared,cost_limit=limit)
+        if result is None:
+            return
+        prices, k, residual, dense = result
         record("5.4", prices, k, paper, partition=a, linearizations=b, residual=residual,
                full_quadratic_rank=dense, shared_terminal=shared)
 
@@ -1374,6 +1555,140 @@ def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
                 best=best, survey_best=survey)
 
 
+def matrix_record(kind, degree, columns, reducers, targets, cost, *, pooled=False):
+    return dict(kind=kind, degree=degree, columns=columns, reducers=reducers,
+                targets=targets, cost=cost, pooled=pooled)
+
+
+def batch_record(kind, degree, batch, omega, prices=(1, 2)):
+    row = batch[0]
+    return matrix_record(kind, degree, *row[:3], batch_detail(batch, omega, prices)[0])
+
+
+def row_record(kind, degree, row, omega, prices=(1, 2)):
+    return matrix_record(kind, degree, *row[:3], standard_detail(row, omega, prices)[0])
+
+
+def route_diagnostics(report, route):
+    """Upper model ledger; multiplicities affect work, not sequential peak size.
+
+    Pooled returns and dense terminal allowances are explicitly marked: their
+    row budgets need not occur together in one actual F4 matrix.
+    """
+    q, w = report['q'], report['omega']
+    stages = []
+
+    def add(name, rows, calls=0):
+        stages.append(dict(name=name, rows=[row for row in rows if row['cost'] != -inf], calls=calls))
+
+    def square(n, calls=0, name="square"):
+        for label, batches, repeat in zip(("learning", "replay"), phases(n), (0, calls)):
+            add(f"{name} n={n} {label}", [
+                matrix_record("input" if b.degree == 2 else "opening", b.degree,
+                              b.columns, b.reducers, b.rows, b.log_ops(w)) for b in batches], repeat)
+
+    def residual(r, s, calls):
+        rows = []
+        assignment(r, s, (w,), diagnostics=rows)
+        add(f"residual r={r}, s={s}", rows, calls)
+
+    def shared(r, pure=False):
+        s = r+1
+        initial = lg(s*comb(r+2, 2)) + (w-2)*lg(s)
+        learn = [matrix_record("input", 2, comb(r+2, 2), 0, s, initial)]
+        replay = list(learn)
+        for d, e, full, retained in one_extra_batches(r):
+            kind = "return" if e else "opening"
+            learn.append(batch_record(kind, d, full, w))
+            replay.append(batch_record(kind, d, retained, w))
+        add(f"shared r={r} learning", learn)
+        add(f"shared r={r} replay", replay, lg(q))
+        verify = lg(4*r*r + 4*s*comb(r+2, 2))
+        point = logsum([*(row['cost'] for row in learn[:-1]), verify])
+        fallback = inf if pure else wxl(q, r, s)
+        if point < fallback:
+            add("exceptional solution branch", learn[:-1] + [
+                matrix_record("verification", None, 0, 0, 0, verify)])
+        else:
+            add("exceptional WXL fallback", [matrix_record("WXL cost", None, 0, 0, 0, fallback)])
+
+    eq = route['equation']
+    if eq == "5.1":
+        square(route['core'])
+    elif eq == "5.2":
+        residual(route['core']-route['guesses'], route['core'], route['guesses']*lg(q))
+    elif eq == "5.3":
+        shared(route['core']-1)
+    else:
+        a, b = route['partition'], route['linearizations']
+        outer, squares, linear = partition_terms(q, report['s0'], a, b)
+        for i, (n, calls) in enumerate(squares, 1):
+            square(n, calls, f"auxiliary {i}")
+        add("linearisation (all assignments)", [
+            matrix_record("linear work", None, 0, 0, 0, logsum(linear))])
+        r, s = route['residual']
+        if route['shared_terminal']:
+            shared(r, pure=True)
+        elif route['full_quadratic_rank']:
+            c, width = comb(r+2, 2), comb(r+3, 3)
+            pairs = r*comb(r, 2)+r*r
+            cost = logsum((2*lg(width)+lg(2*pairs), lg(width)+(w-1)*lg(2*pairs)))
+            add(f"dense terminal r={r}, s={s}", [
+                matrix_record("input", 2, c, 0, s, lg(s)+(w-1)*lg(c)),
+                matrix_record("degree <=3 pool", 3, width, width, 2*pairs, cost, pooled=True)
+            ], outer*lg(q))
+        else:
+            residual(r, s, outer*lg(q))
+    return stages
+
+
+def print_diagnostics(report, route, verbosity):
+    stages = route_diagnostics(report, route)
+    total = logsum(logsum(row['cost'] for row in stage['rows']) + stage['calls'] for stage in stages)
+    if abs(total-route['log2_upper_field_ops']) > 1e-8:
+        raise RuntimeError("diagnostic ledger does not match the Upper estimate")
+    print(f"\nUpper matrix budgets for route {route['equation']}; all sizes and costs below are log2.")
+    print("Rows = reducers + target rows; storage = dense rows*columns*ceil(log2(q)) bits.")
+    print("Storage is a dense envelope, not the paper's sparse storage or total process memory.")
+    print("Repeated solves are sequential; multiplicities scale work only. Pools are aggregate allowances.")
+    peaks = []
+    for stage in stages:
+        rows, calls = stage['rows'], stage['calls']
+        if not rows:
+            continue
+        print(f"  {stage['name']}: log2 calls={calls:.4f}, "
+              f"log2 field ops/call={logsum(row['cost'] for row in rows):.4f}, "
+              f"log2 total={logsum(row['cost'] for row in rows)+calls:.4f}")
+        matrices = [row for row in rows if row['columns'] and not row['pooled']]
+        def storage(row):
+            return lg((row['reducers']+row['targets'])*row['columns']*((report['q']-1).bit_length()))
+        if matrices:
+            peak = max(matrices, key=storage)
+            peaks.append((storage(peak), stage['name'], peak))
+            print(f"    peak columns={max(lg(row['columns']) for row in matrices):.4f}; "
+                  f"peak rows={max(lg(row['reducers']+row['targets']) for row in matrices):.4f}; "
+                  f"peak dense bits={storage(peak):.4f} at {peak['kind']} d={peak['degree']} "
+                  f"(rows={lg(peak['reducers']+peak['targets']):.4f}, columns={lg(peak['columns']):.4f})")
+        if verbosity >= 2:
+            header = "    degree  kind                   rows    columns   reducers    targets"
+            if verbosity >= 3:
+                header += "   ops/call  ops* calls"
+            print(header)
+            for row in rows:
+                degree = "-" if row['degree'] is None else str(row['degree'])
+                counts = [row['reducers']+row['targets'], row['columns'], row['reducers'], row['targets']]
+                line = f"    {degree:>6}  {row['kind']:20}" + "".join(f"{lg(n):11.4f}" if n else f"{'-':>11}" for n in counts)
+                if verbosity >= 3:
+                    line += f"{row['cost']:11.4f}{row['cost']+calls:11.4f}"
+                print(line)
+    if peaks:
+        bits, name, row = max(peaks, key=lambda item: item[0])
+        print(f"  Peak dense bits across explicit batches: {bits:.4f} ({name}, d={row['degree']}).")
+    if any(row['pooled'] for stage in stages for row in stage['rows']):
+        print("  Pooled rows are excluded from explicit-batch peaks; these peaks do not cover the pooled phases.")
+    print(f"  Ledger total: {total:.4f} log2 field operations (matches Upper).")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1383,6 +1698,8 @@ def main():
     parser.add_argument("q", type=int, nargs="?", help="finite field order (default: 256)")
     parser.add_argument("omega", type=float, nargs="?",
                         help="linear algebra exponent in [2, 3] (default: 2.81)")
+    parser.add_argument("-v", "--verbosity", type=int, choices=range(4), default=1,
+                        help="0: final Upper only; 1: summary (default); 2: peaks and batch dimensions; 3: batch costs")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--generic", action="store_true",
                         help="use generic slicing even when dimensions match a survey preset")
@@ -1397,13 +1714,18 @@ def main():
         if getattr(args, name) is None:
             setattr(args, name, value)
             defaults.append(f"{name}={value}")
-    if defaults:
+    if defaults and args.verbosity:
         print("Using defaults: " + ", ".join(defaults), flush=True)
     try:
         report = estimate(args.q, args.n0, args.s0, args.omega, generic=args.generic,
                           paper_only=args.paper_only)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.verbosity == 0:
+        best = report['best']
+        print(f"Upper: 2^{best['log2_upper_field_ops']:.4f} field operations "
+              f"(2^{best['log2_upper_gate_equivalents']:.4f} gate equivalents)")
+        return
     print(f"q={args.q}  n0={args.n0}  s0={args.s0}  omega={args.omega:g}")
     print(f"Preset: {report['preset']} | reduction: {report['reduction']}"
           + (f" | square core: {report['core']}" if report["core"] else ""))
@@ -1424,18 +1746,18 @@ def main():
         return f"{method_names[eq]} ({eq})"
 
     print(f"{'Method':22} {'F4 (Lower)':>11} {'F4 (Upper)':>12} {'k_out':>8}"
-          "    [log2 gate equivalents]")
+          "    [log2 field operations]")
 
     def show(row):
-        print(f"{method_label(row):22} {row['log2_lower_gate_equivalents']:11.4f}"
-              f" {row['log2_upper_gate_equivalents']:12.4f} {row['k_out']:8d}")
+        print(f"{method_label(row):22} {row['log2_lower_field_ops']:11.4f}"
+              f" {row['log2_upper_field_ops']:12.4f} {row['k_out']:8d}"
+              f"    (log2 gate equivalents: Lower={row['log2_lower_gate_equivalents']:.4f},"
+              f" Upper={row['log2_upper_gate_equivalents']:.4f})")
         if "partition" in row:
             print(f"       a={row['partition']}  b={row['linearizations']}"
                   f"  terminal (variables, equations)={row['residual']}")
             if row["full_quadratic_rank"]:
                 print("       Assumes full quadratic column rank on every assignment.")
-        print(f"       log2 field ops: Lower={row['log2_lower_field_ops']:.4f},"
-              f" Upper={row['log2_upper_field_ops']:.4f}")
 
     for eq in sorted(report["methods"]):
         show(report["methods"][eq])
@@ -1444,8 +1766,10 @@ def main():
     if not args.paper_only:
         best = report["best"]
         print(f"Lowest Upper estimate among explored routes: {method_label(best)}, "
-              f"2^{best['log2_upper_gate_equivalents']:.4f} gate equivalents "
-              f"(2^{best['log2_upper_field_ops']:.4f} field operations).")
+              f"2^{best['log2_upper_field_ops']:.4f} field operations "
+              f"(2^{best['log2_upper_gate_equivalents']:.4f} gate equivalents).")
+    if args.verbosity >= 2:
+        print_diagnostics(report, report['best'], args.verbosity)
 
 
 if __name__ == "__main__":

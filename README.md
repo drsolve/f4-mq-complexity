@@ -32,6 +32,55 @@ Lower and Upper evaluate the same route and guess count with lower and upper bou
 
 For a paper parameter set, `--paper-only` selects the route reported in the application tables. Omit the flag to compare the implemented routes, including candidate variable partitions with F4 for every auxiliary and terminal solve. To apply generic slicing to dimensions that match a named parameter set, pass `--generic`.
 
+## Detailed matrix budgets
+
+Use `-v LEVEL` (or `--verbosity LEVEL`) to expand the route with the lowest
+Upper estimate. With `--paper-only`, this expands the paper's selected route.
+
+| Level | Output |
+| --- | --- |
+| `0` | Only the final Upper estimate, in field operations (gate equivalents in parentheses) |
+| `1` (default) | Existing cost summary |
+| `2` | Also show stage costs and multiplicities, peak rows/columns and dense storage, plus each batch's degree, rows, columns, reducers, and targets |
+| `3` | Also show each batch's field-operation cost per call and across all calls |
+
+The summary uses field operations as the primary unit, with gate-equivalent
+conversions in parentheses.
+
+Integer matrix budgets are reused within the same Python process when
+repricing residual systems or shared traces and when displaying diagnostics.
+These bounded in-memory caches do not persist across command-line runs.
+
+Hybrid search sums each candidate's matrix costs incrementally. It stops
+evaluating a guess count once its accumulated Upper-model cost exceeds the
+current best, including the cost of guesses. This preserves the minimum and
+the preference for fewer guesses on ties; it does not use the reported Lower
+scenario for pruning. Truncated candidates are not cached as complete prices.
+The Hilbert-profile peak is used only to try a promising guess count early;
+it never excludes a candidate. Additional partition candidates use the same
+partial-cost cutoff against the current best partition, preserving the best
+entry for each method in the summary.
+
+```sh
+python3 f4_estimate.py 119 45 256 2.81 --paper-only -v 3
+```
+
+Dimensions, multiplicities and costs in the detailed output are base-two
+logarithms; degrees are ordinary integers and `-` denotes a zero count or an
+inapplicable degree. The ledger uses the Upper model and checks that its
+costs sum to the original Upper estimate. Learning, replay, exceptional
+branches and partition subproblems are shown separately. Repeated calls
+scale work but do not scale peak storage, assuming sequential execution.
+
+These are model budgets, not measured matrices. Dense storage uses
+`(reducers + targets) * columns * ceil(log2(q))` coefficient bits; it differs
+from the paper's sparse storage estimate and excludes trace indices and
+other implementation memory. Peak rows and peak columns can occur in
+different batches; the storage peak reports its own batch and dimensions.
+General returning phases and dense terminal phases can use aggregate
+allowances rather than individual matrices. These appear as pools and are
+excluded from explicit-batch peaks, so those peaks do not cover pooled phases.
+
 ## Check the Lean proofs
 
 The project pins Lean and Mathlib to v4.31.0. With Elan installed, run
