@@ -1,4 +1,4 @@
-"""Standalone F4 matrix-cost estimator (paper equations 5.1 through 5.4).
+"""Standalone F4 matrix-cost estimator.
 
 Run python3 f4_estimate.py n0 [s0 [q [omega]]] [--paper-only | --generic].
 Omitted arguments default to s0=n0, q=256 and omega=2.81.
@@ -737,7 +737,7 @@ def compressed_return(r, s, fall, multiplier=None):
             mass.row_length(d), weight)
 
 
-# Per-assignment work and hybrid guessing, (5.2) (affine/prefix_update_cost.py).
+# Per-assignment work and hybrid guessing (affine/prefix_update_cost.py).
 
 
 class PrefixUpdates:
@@ -1190,12 +1190,12 @@ def top_row(n, d, ledger, rank):
 
 
 @lru_cache(None)
-def phases(n):
+def square_batches(n):
     affine = PrefixUpdates(n,n)
     top = PrefixUpdates(n,n,homogeneous=True)
     widths = (comb(n + 1, 2), comb(n + 2, 2))
     inputs = [Batch(2, c, 0, n, c, n, c, 0, 0) for c in widths]
-    learn, replay = [inputs[0]], [inputs[1]]
+    learn, replay, direct = [inputs[0]], [inputs[1]], [inputs[1]]
     for d in range(3,n+3):
         z = affine.mass.generators[d]
         c,b,u,v,_,length,prior = refined_batch(n,n,d,affine.mass,affine.prefixes,z)
@@ -1204,11 +1204,32 @@ def phases(n):
         mass,updates,selected = affine.sparse_parts(d,prior,u,length,retained=z)
         seeds = opening_seeds(n,n,d)
         full = Batch(d,c,b,u,v,z,length,mass,updates,seeds)
+        direct.append(full)
         replay.append(full._replace(rows=z,updates=selected,seeds=ceildiv(z,min(d,n))))
         c,b,v,length,prior = top_row(n,d,top,z)
         assembly,updates = top.sparse_parts(d,prior,u,length)
         learn.append(Batch(d,c,b,u,v,z,length,assembly-u*length,updates,seeds))
-    return learn, replay
+    return learn, replay, direct
+
+
+def phases(n):
+    return square_batches(n)[:2]
+
+
+def direct_comparison(report):
+    """Direct affine F4 on the same square core, without learning a trace."""
+    core = report["core"]
+    if core is None:
+        return None
+    batches = square_batches(core)[2]
+    omega, q = report["omega"], report["q"]
+    upper = logsum(batch.log_ops(omega) for batch in batches)
+    lower = logsum(batch.narrow().log_ops(omega) for batch in batches)
+    gates = lg(2*lg(q)**2 + lg(q))
+    return dict(equation="direct", core=core, guesses=0, k_out=0,
+                log2_field_ops=upper, log2_gate_equivalents=upper+gates,
+                log2_upper_field_ops=upper, log2_upper_gate_equivalents=upper+gates,
+                log2_lower_field_ops=lower, log2_lower_gate_equivalents=lower+gates)
 
 
 # Shared traces and WXL block prices (affine/partition_trace_comparison.py).
@@ -1503,7 +1524,10 @@ def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
         full = one[0] if one is not None else general[0]
         return [k*lg(q)+v for v in (full, narrow_residual(r,core,prime,omega))]
 
-    if name in CORE_GUESSES:
+    # The main QR-UOV V row uses a shared terminal partition; the two
+    # appendix exponent groups retain their fixed Hashimoto-core route.
+    main_qr_partition = name == "QR-UOV V" and omega not in (2.37, 2.25)
+    if name in CORE_GUESSES and not main_qr_partition:
         k = CORE_GUESSES[name]
         if omega in (2.37, 2.25):
             k = int(name != "uov-Ip")
@@ -1525,6 +1549,8 @@ def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
     fixed = PARTITIONS.get(name)
     if fixed:
         add_partition(*fixed, paper=True)
+    if main_qr_partition:
+        add_partition((101, 3), (0,), paper=True, shared=True)
     if not paper_only:
         record("5.1", core_price(0), 0, core=core)
         (_, k), = hybrid(core, q, (omega,))
@@ -1549,9 +1575,11 @@ def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
                     add_partition((r,t),(0,),shared=True)
     if fixed:
         reduction = "partition" if paper_only else "partition and generic square slice"
+    if main_qr_partition:
+        reduction = "partition" if paper_only else "partition and Hashimoto"
     best = min(methods.values(), key=lambda row: row["log2_field_ops"])
     return dict(q=q, n0=n0, s0=s0, omega=omega, preset=name, reduction=reduction,
-                core=None if fixed and paper_only else core, methods=methods, skipped=skipped,
+                core=None if (fixed or main_qr_partition) and paper_only else core, methods=methods, skipped=skipped,
                 best=best, survey_best=survey)
 
 
@@ -1613,7 +1641,13 @@ def route_diagnostics(report, route):
             add("exceptional WXL fallback", [matrix_record("WXL cost", None, 0, 0, 0, fallback)])
 
     eq = route['equation']
-    if eq == "5.1":
+    if eq == "direct":
+        n = route['core']
+        add(f"direct affine n={n}", [
+            matrix_record("input" if b.degree == 2 else "opening", b.degree,
+                          b.columns, b.reducers, b.rows, b.log_ops(w))
+            for b in square_batches(n)[2]])
+    elif eq == "5.1":
         square(route['core'])
     elif eq == "5.2":
         residual(route['core']-route['guesses'], route['core'], route['guesses']*lg(q))
@@ -1642,12 +1676,23 @@ def route_diagnostics(report, route):
     return stages
 
 
+def method_label(row):
+    names = {
+        "5.1": "Square F4 (learn + replay)",
+        "direct": "Direct affine F4",
+        "5.2": "Hybrid F4",
+        "5.3": "Shared-trace F4",
+        "5.4": "Partitioned F4",
+    }
+    return names[row["equation"]]
+
+
 def print_diagnostics(report, route, verbosity):
     stages = route_diagnostics(report, route)
     total = logsum(logsum(row['cost'] for row in stage['rows']) + stage['calls'] for stage in stages)
     if abs(total-route['log2_upper_field_ops']) > 1e-8:
         raise RuntimeError("diagnostic ledger does not match the Upper estimate")
-    print(f"\nUpper matrix budgets for route {route['equation']}; all sizes and costs below are log2.")
+    print(f"\nUpper matrix budgets for {method_label(route)}; all sizes and costs below are log2.")
     print("Rows = reducers + target rows; storage = dense rows*columns*ceil(log2(q)) bits.")
     print("Storage is a dense envelope, not the paper's sparse storage or total process memory.")
     print("Repeated solves are sequential; multiplicities scale work only. Pools are aggregate allowances.")
@@ -1729,38 +1774,28 @@ def main():
     print(f"q={args.q}  n0={args.n0}  s0={args.s0}  omega={args.omega:g}")
     print(f"Preset: {report['preset']} | reduction: {report['reduction']}"
           + (f" | square core: {report['core']}" if report["core"] else ""))
-    print("Conditional on the paper's staircase and pivot profiles; matrix work only.")
     print("Gate equivalents per field operation: 2*(log2 q)^2 + log2 q.")
     if "square slice" in report["reduction"]:
         print("Square-core pricing assumes one successful specialization of the surplus variables.")
     print("Lower and Upper refer to F4 matrix column counts. The Lower estimate gives no lower bound on attack complexity.")
-    method_names = {
-        "5.1": "Square F4",
-        "5.2": "Hybrid F4",
-        "5.3": "Shared-trace F4",
-        "5.4": "Partitioned F4",
-    }
-
-    def method_label(row):
-        eq = row["equation"]
-        return f"{method_names[eq]} ({eq})"
-
-    print(f"{'Method':22} {'F4 (Lower)':>11} {'F4 (Upper)':>12} {'k_out':>8}"
+    print(f"{'Method':28} {'F4 (Lower)':>11} {'F4 (Upper)':>12} {'k_out':>8}"
           "    [log2 field operations]")
 
     def show(row):
-        print(f"{method_label(row):22} {row['log2_lower_field_ops']:11.4f}"
+        print(f"{method_label(row):28} {row['log2_lower_field_ops']:11.4f}"
               f" {row['log2_upper_field_ops']:12.4f} {row['k_out']:8d}"
               f"    (log2 gate equivalents: Lower={row['log2_lower_gate_equivalents']:.4f},"
               f" Upper={row['log2_upper_gate_equivalents']:.4f})")
-        if "partition" in row:
-            print(f"       a={row['partition']}  b={row['linearizations']}"
-                  f"  terminal (variables, equations)={row['residual']}")
-            if row["full_quadratic_rank"]:
-                print("       Assumes full quadratic column rank on every assignment.")
+        if row.get("full_quadratic_rank"):
+            print("       Assumes full quadratic column rank on every assignment.")
 
+    comparison = direct_comparison(report)
     for eq in sorted(report["methods"]):
         show(report["methods"][eq])
+        if eq == "5.1" and comparison is not None:
+            show(comparison)
+    if comparison is not None and "5.1" not in report["methods"]:
+        show(comparison)
     for candidate, reason in report["skipped"].items():
         print(f"Skipped {candidate}: {reason}.")
     if not args.paper_only:
@@ -1770,6 +1805,8 @@ def main():
               f"(2^{best['log2_upper_gate_equivalents']:.4f} gate equivalents).")
     if args.verbosity >= 2:
         print_diagnostics(report, report['best'], args.verbosity)
+        if comparison is not None:
+            print_diagnostics(report, comparison, args.verbosity)
 
 
 if __name__ == "__main__":
