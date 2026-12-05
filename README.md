@@ -30,7 +30,54 @@ The Thomae–Wolf reduction gives a square core of 44 equations in 44 variables 
 
 Lower and Upper evaluate the same route and guess count with lower and upper bounds on the number of matrix columns. The gate conversion for this field is 136 gate equivalents per field operation.
 
-For a paper parameter set, `--paper-only` selects the route reported in the application tables. Omit the flag to compare the implemented routes, including candidate variable partitions with F4 for every auxiliary and terminal solve. To apply generic slicing to dimensions that match a named parameter set, pass `--generic`.
+The default uses automatic Thomae–Wolf reduction where applicable and compares
+Square, Hybrid and Shared-trace F4. Optional reductions and explicit configurations:
+
+| Option | Behavior | Reference |
+| --- | --- | --- |
+| `--guesses K` | Fix the core guess count | Bettale et al., [JMC 2009](https://doi.org/10.1515/JMC.2009.009) |
+| `--hashimoto A` / `--hashimoto auto` | Use reduction A, or also search admissible Hashimoto cores | Hashimoto, [JSIAM Letters 2023](https://doi.org/10.14495/jsiaml.15.53) |
+| `--partition A0,A1,... --linearizations B0,B1,...` | Price the specified partition only; omitted linearizations are zero | Asanuma et al., [ePrint 2026/1054](https://eprint.iacr.org/2026/1054) |
+| `--shared-trace` | Use one-guess shared traces on the core or specified partition terminal | Kouba, Neiger and Safey El Din, [arXiv 2026](https://arxiv.org/abs/2603.16378v1) |
+
+Hashimoto costs include auxiliary solves. The candidate search is not exhaustive;
+all costs measure F4 matrix work.
+
+## Paper results
+
+```sh
+python3 f4_estimate.py --list-paper
+python3 f4_estimate.py --check-paper          # all cases
+python3 f4_estimate.py --check-paper 1 2      # selected IDs
+```
+
+Checks compare F4 Lower, Upper and outer guesses at `omega=2.81` with the
+paper’s main tables, using the paper’s routes. A mismatch returns exit status 1.
+
+F4 Upper is $\log_2$ field operations, with $\log_2$ gate equivalents in parentheses.
+Settings below follow the positional arguments.
+Thomae–Wolf reduction is applied automatically where applicable.
+`--check-paper` preserves the paper's configurations, including its dominant-core
+cost convention for Hashimoto; general estimates also charge auxiliary solves.
+
+| ID | Instance | n0 | s0 | q | F4 Upper | Settings |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 1 | uov-Ip | 119 | 45 | 256 | 128.9648 (136.05) | `--guesses 0` |
+| 2 | uov-Is | 160 | 64 | 16 | 169.6565 (174.83) | `--guesses 12` |
+| 3 | uov-III | 193 | 72 | 256 | 208.7623 (215.85) | `--shared-trace` |
+| 4 | uov-V | 259 | 96 | 256 | 277.7722 (284.86) | `--shared-trace` |
+| 5 | QR-UOV I | 210 | 54 | 127 | 149.6018 (156.31) | `--hashimoto 3 --guesses 0` |
+| 6 | QR-UOV III | 306 | 78 | 127 | 219.6851 (226.39) | `--hashimoto 3 --shared-trace` |
+| 7 | QR-UOV V | 411 | 105 | 127 | 296.8770 (303.59) | `--partition 101,3 --shared-trace` |
+| 8 | MQOM I | 64 | 64 | 16 | 171.9519 (177.12) | `--guesses 17` |
+| 9 | MQOM III | 96 | 96 | 16 | 251.9187 (257.09) | `--guesses 21` |
+| 10 | MQOM V | 128 | 128 | 16 | 331.1137 (336.28) | `--guesses 30` |
+| 11 | MAYO1 | 880 | 80 | 16 | 147.1587 (152.33) | `--partition 19,12,8,6,2 --linearizations 16,10,6,5` |
+| 12 | MAYO3 | 1298 | 108 | 16 | 218.0490 (223.22) | `--partition 23,14,9,8,2,1 --linearizations 21,13,8,7,1` |
+| 13 | MAYO5 | 1848 | 142 | 16 | 317.4020 (322.57) | `--partition 88,18 --linearizations 2` |
+| 14 | SNOVA I-B | 744 | 96 | 16 | 225.3170 (230.49) | `--partition 62,10 --linearizations 1` |
+| 15 | SNOVA III-B | 1032 | 120 | 16 | 284.1259 (289.30) | `--partition 86,10 --linearizations 1` |
+| 16 | SNOVA V-B | 1350 | 150 | 16 | 358.0429 (363.21) | `--partition 105,10 --linearizations 1` |
 
 ## Detailed matrix budgets
 
@@ -44,15 +91,14 @@ Use `-v LEVEL` (or `--verbosity LEVEL`) to control the output:
 | `3` | Also include per-batch costs and call multiplicities |
 
 ```sh
-python3 f4_estimate.py 119 45 256 2.81 --paper-only -v 3
+python3 f4_estimate.py --check-paper 1 -v 3
 ```
 
 `Square F4 (learn + replay)` includes homogeneous learning and affine replay.
 When a square core is used, `Direct affine F4` gives a comparison without
 learning or outer guesses; it does not change the selected route.
 
-Details use the lowest-Upper route, or the paper’s selected route with
-`--paper-only`, and include the direct affine comparison when available. Dimensions and costs are base-two logarithms; degrees are
+Dimensions and costs in detailed output are base-two logarithms; degrees are
 ordinary integers. Batch costs sum to the Upper estimate.
 
 Matrix dimensions are model estimates. Dense storage counts coefficient bits

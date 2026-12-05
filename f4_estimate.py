@@ -1,23 +1,26 @@
 """Standalone F4 matrix-cost estimator.
 
-Run python3 f4_estimate.py n0 [s0 [q [omega]]] [--paper-only | --generic].
+Run python3 f4_estimate.py n0 [s0 [q [omega]]].
 Omitted arguments default to s0=n0, q=256 and omega=2.81.
 Run without arguments to show this help.
-estimate(q, n0, s0, omega) also returns the application-table row as survey_best.
-At 2.25 and 2.37 we use the appendix choices; other exponents reprice the
-main-table choices. Lower and Upper refer to F4 matrix column counts. The Lower estimate gives no lower bound on attack complexity.
-Lower uses the same route and guesses as Upper.
-Exploration compares square-core routes and pure-F4 partitions. Candidate
-partitions include a WXL-selected two-block shape and the published shapes;
-the search does not exhaust all multiblock shapes. Only the standard library
-is required.
+Use --list-paper for paper case IDs, or --check-paper [ID ...] to verify them.
+Default searches depend only on the field and dimensions, not named schemes.
+The default applies even-characteristic Thomae-Wolf reduction where applicable,
+then compares Square, Hybrid and Shared-trace F4 on the resulting square core.
+Hashimoto reductions (including auxiliary solves) are opt-in.
+Use --partition to price an explicitly specified block configuration.
+--check-paper reproduces the main application-table results at omega=2.81;
+default searches do not consult the parameter catalogue.
+Lower and Upper use the same route and guesses with different column-width
+bounds. Lower is not a lower bound on attack complexity. Costs cover F4 matrix
+work; linear reduction setup is excluded. Only the standard library is required.
 """
 
 import argparse
 from bisect import bisect_left
 from functools import lru_cache
 from itertools import accumulate
-from math import comb, inf, isfinite, isqrt, log2
+from math import comb, expm1, inf, isfinite, isqrt, log2
 from typing import NamedTuple
 
 
@@ -995,6 +998,70 @@ def assignment_price_terms(r, s, exponents):
                             for w in exponents)
 
 
+@lru_cache(maxsize=256)
+def unavoidable_schur_rows(r, s):
+    """Opening/one-extra Schur dimensions, without reducer-support geometry.
+
+    Dense and sparse Upper costs both contain these same Schur terms.
+    General terminal/return costs are omitted, so their sum is a safe
+    partial Upper cost, not the reported Lower width scenario.
+    """
+    h = profile(r, s)
+    regularity = len(h)
+    last = regularity-1
+    one_extra = s == r+1
+    fall = s-last+1 if one_extra else None
+    stop = fall if one_extra else regularity
+    rows = []
+    for d in range(3, stop+1):
+        pairs = pair_row_budgets(r, s, d-1)[1] // 2
+        if not pairs:
+            continue
+        generators = sum(max(0, H(j, s, d-1)-H(j, s, d)) for j in range(1,r+1))
+        residual = sum(h[:d+1]) + generators
+        rank = (generators + (h[last] if d == fall else 0) if one_extra or d < regularity
+                else residual)
+        rows.append((residual, pairs, rank))
+    if one_extra:
+        rows.extend((comb(s,e-1), r*h[e], h[e-1]) for e in range(last,0,-1))
+    return tuple(rows)
+
+
+def schur_cost(residual, rows, rank, omega):
+    if not rows:
+        return -inf
+    return lg(residual)+lg(rows)+(omega-2)*lg(max(1,min(rows,residual,rank)))
+
+
+@lru_cache(maxsize=256)
+def square_schur_floor(n, omega):
+    """Mandatory Schur work of homogeneous learning and affine replay."""
+    h = profile(n,n)
+    terms = [lg(c)+(omega-1)*lg(n) for c in (comb(n+1,2),comb(n+2,2))]
+    for d in range(3,n+3):
+        pairs = pair_row_budgets(n,n,d-1)[1] // 2
+        if not pairs:
+            continue
+        rank = sum(max(0,H(j,n,d-1)-H(j,n,d)) for j in range(1,n+1))
+        terms.append(schur_cost(H(n,n,d)+rank,pairs,rank,omega))
+        terms.append(schur_cost(sum(h[:d+1])+rank,rank,rank,omega))
+    return logsum(terms)
+
+
+def assignment_schur_floor(r, s, omega):
+    initial = lg(s*comb(r+2,2)) + (omega-2)*lg(min(s,N(r,2)))
+    return logsum([initial, *(schur_cost(v,p,z,omega) for v,p,z in unavoidable_schur_rows(r,s))])
+
+
+def shared_schur_floor(q, r, omega):
+    s = r+1
+    initial = lg(s*comb(r+2,2)) + (omega-2)*lg(s)
+    rows = unavoidable_schur_rows(r,s)
+    learn = logsum([initial, *(schur_cost(v,p,z,omega) for v,p,z in rows)])
+    replay = logsum([initial, *(schur_cost(v,z,z,omega) for v,p,z in rows)])
+    return logsum((learn, lg(q)+replay))
+
+
 def bounded_assignment(r, s, exponents, limits):
     """Complete prices or None for candidates whose accumulated price exceeds a limit.
 
@@ -1003,8 +1070,11 @@ def bounded_assignment(r, s, exponents, limits):
     Final sums keep the original term order and summation convention.
     """
     terms = [[] for _ in exponents]
-    active = [True] * len(exponents)
+    active = [assignment_schur_floor(r, s, w) <= limit+1e-10
+              for w, limit in zip(exponents, limits)]
     totals = [None] * len(exponents)
+    if not any(active):
+        return totals
     for prices in assignment_price_terms(r, s, exponents):
         for i, price in enumerate(prices):
             if active[i]:
@@ -1021,7 +1091,25 @@ def bounded_assignment(r, s, exponents, limits):
 
 @lru_cache(None)
 def hybrid(s, q, exponents):
-    best = [(logsum(square_prices(s, w)), 0) for w in exponents]
+    return hybrid_search(s, q, exponents)
+
+
+def hybrid_search(s, q, exponents, limits=None):
+    """Find each core optimum within an optional external Upper budget.
+
+    None means no core optimum fits the budget. Capped searches are not
+    cached as complete results. Successful searches preserve ties at fewer
+    guesses, including the zero-guess square baseline.
+    """
+    if limits is None:
+        limits = (inf,) * len(exponents)
+    best = []
+    for w, limit in zip(exponents, limits):
+        if limit != inf and square_schur_floor(s,w) > limit+1e-10:
+            best.append((limit, inf))
+        else:
+            bits = logsum(square_prices(s,w))
+            best.append((bits,0) if bits <= limit else (limit,inf))
     admissible_guesses = [k for k in range(s) if s <= N(s-k, 2)]
     # The Hilbert peak only orders the search; it is NOT a pruning bound.
     # An early promising candidate makes the exact partial-sum cutoff useful.
@@ -1046,7 +1134,7 @@ def hybrid(s, q, exponents):
         for i, bits in enumerate(prices):
             if bits is not None:
                 best[i] = min(best[i], (guesses + bits, k))
-    return best
+    return [None if k == inf else (bits, k) for bits, k in best]
 
 
 # Lower column substitutions (affine/lower_width_scenario.py).
@@ -1189,13 +1277,12 @@ def top_row(n, d, ledger, rank):
     return c,c-v,v,length,bound
 
 
-@lru_cache(None)
-def square_batches(n):
+def square_batch_stream(n):
     affine = PrefixUpdates(n,n)
     top = PrefixUpdates(n,n,homogeneous=True)
     widths = (comb(n + 1, 2), comb(n + 2, 2))
     inputs = [Batch(2, c, 0, n, c, n, c, 0, 0) for c in widths]
-    learn, replay, direct = [inputs[0]], [inputs[1]], [inputs[1]]
+    yield inputs[0], inputs[1], inputs[1]
     for d in range(3,n+3):
         z = affine.mass.generators[d]
         c,b,u,v,_,length,prior = refined_batch(n,n,d,affine.mass,affine.prefixes,z)
@@ -1204,12 +1291,38 @@ def square_batches(n):
         mass,updates,selected = affine.sparse_parts(d,prior,u,length,retained=z)
         seeds = opening_seeds(n,n,d)
         full = Batch(d,c,b,u,v,z,length,mass,updates,seeds)
-        direct.append(full)
-        replay.append(full._replace(rows=z,updates=selected,seeds=ceildiv(z,min(d,n))))
+        replay = full._replace(rows=z,updates=selected,seeds=ceildiv(z,min(d,n)))
         c,b,v,length,prior = top_row(n,d,top,z)
         assembly,updates = top.sparse_parts(d,prior,u,length)
-        learn.append(Batch(d,c,b,u,v,z,length,assembly-u*length,updates,seeds))
-    return learn, replay, direct
+        learn = Batch(d,c,b,u,v,z,length,assembly-u*length,updates,seeds)
+        yield learn, replay, full
+
+
+_square_budgets = {}
+
+
+def square_batches(n):
+    if n not in _square_budgets:
+        _square_budgets[n] = tuple(map(list, zip(*square_batch_stream(n))))
+    return _square_budgets[n]
+
+
+def bounded_square_prices(n, omega, limit):
+    """Stop a losing square core between degrees; cache only complete budgets."""
+    if n not in _square_budgets and limit != inf:
+        stages = ([], [], [])
+        costs = ([], [])
+        for batches in square_batch_stream(n):
+            for stage, batch in zip(stages,batches):
+                stage.append(batch)
+            for terms, batch in zip(costs,batches):
+                terms.append(batch.log_ops(omega))
+            partial = logsum(logsum(terms) for terms in costs)
+            if partial > limit+1e-10:
+                return None
+        _square_budgets[n] = stages
+    prices = tuple(logsum(square_prices(n,omega,narrow)) for narrow in (False,True))
+    return prices if prices[0] <= limit+1e-10 else None
 
 
 def phases(n):
@@ -1225,8 +1338,12 @@ def direct_comparison(report):
     omega, q = report["omega"], report["q"]
     upper = logsum(batch.log_ops(omega) for batch in batches)
     lower = logsum(batch.narrow().log_ops(omega) for batch in batches)
+    reference = report['methods'].get("5.1", report["best"])
+    auxiliary = reference.get("auxiliary", ())
+    extra_upper, extra_lower = auxiliary_prices(auxiliary, omega, direct=True)
+    upper, lower = logsum((upper, extra_upper)), logsum((lower, extra_lower))
     gates = lg(2*lg(q)**2 + lg(q))
-    return dict(equation="direct", core=core, guesses=0, k_out=0,
+    return dict(equation="direct", auxiliary=auxiliary, core=core, guesses=0, k_out=0,
                 log2_field_ops=upper, log2_gate_equivalents=upper+gates,
                 log2_upper_field_ops=upper, log2_upper_gate_equivalents=upper+gates,
                 log2_lower_field_ops=lower, log2_lower_gate_equivalents=lower+gates)
@@ -1308,23 +1425,6 @@ def _one_extra_batches(r):
         yield e+1, e, selected_batch(row, mass, pairs * mass, pairs), selected_batch(row, mass, rank * mass, rank)
 
 
-@lru_cache(maxsize=128)
-def best_two_block_xl(q, n, m):
-    best = (float("inf"), ())
-    for a in range(1, m - 1):
-        for t in range(1, m - a):
-            if a * t > n - m:
-                break
-            surplus = m - a - t
-            visits = surplus * lg(q)
-            for b in range(min(a - 1, (n - a) // a - t) + 1):
-                r = a - b
-                total = logsum((lg(a) + wxl(q, t + b, t + b), visits + wxl(q, t, t),
-                                visits + lg(a * b * b), visits + wxl(q, r, r + surplus)))
-                best = min(best, (total, (a, t, b, surplus)))
-    return best
-
-
 # Partition sizes and call multiplicities (affine/application_survey.py).
 
 
@@ -1378,6 +1478,38 @@ CORE_GUESSES = {
 }
 
 
+# Reference values from the main application tables at omega=2.81.
+# Used only by explicit paper verification, never by the default search.
+class PaperCase(NamedTuple):
+    name: str
+    q: int
+    n0: int
+    s0: int
+    lower_gates: float
+    upper_gates: float
+    guesses: int
+
+
+PAPER_CASES = {
+    1: PaperCase('uov-Ip', 256, 119, 45, 126.76, 136.05, 0),
+    2: PaperCase('uov-Is', 16, 160, 64, 166.59, 174.83, 12),
+    3: PaperCase('uov-III', 256, 193, 72, 209.96, 215.85, 1),
+    4: PaperCase('uov-V', 256, 259, 96, 270.80, 284.86, 1),
+    5: PaperCase('QR-UOV I', 127, 210, 54, 145.99, 156.31, 0),
+    6: PaperCase('QR-UOV III', 127, 306, 78, 215.02, 226.39, 1),
+    7: PaperCase('QR-UOV V', 127, 411, 105, 289.94, 303.59, 1),
+    8: PaperCase('MQOM I', 16, 64, 64, 170.63, 177.12, 17),
+    9: PaperCase('MQOM III', 16, 96, 96, 246.00, 257.09, 21),
+    10: PaperCase('MQOM V', 16, 128, 128, 318.31, 336.28, 30),
+    11: PaperCase('MAYO1', 16, 880, 80, 152.32, 152.33, 33),
+    12: PaperCase('MAYO3', 16, 1298, 108, 223.22, 223.22, 51),
+    13: PaperCase('MAYO5', 16, 1848, 142, 312.34, 322.57, 36),
+    14: PaperCase('SNOVA I-B', 16, 744, 96, 221.67, 230.49, 24),
+    15: PaperCase('SNOVA III-B', 16, 1032, 120, 277.27, 289.30, 24),
+    16: PaperCase('SNOVA V-B', 16, 1350, 150, 349.23, 363.21, 35),
+}
+
+
 def is_prime_power(q):
     if q < 2:
         return False
@@ -1393,6 +1525,8 @@ def is_prime_power(q):
 
 def shared_cost(q, r, prime, omega, *, pure=False, cost_limit=None):
     """Complete prices, or None when partial Upper work exceeds cost_limit."""
+    if cost_limit is not None and shared_schur_floor(q,r,omega) > cost_limit+1e-10:
+        return None
     s = r + 1
     h = profile(r, s)
     block = min(r, (isqrt(8*s + 1)-1)//2)
@@ -1469,7 +1603,59 @@ def partition_prices(q, n, m, a, b, prime, omega, *, shared=False, cost_limit=No
     return costs, outer, (r,s), dense
 
 
-def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
+def core_routes(q, n, m, *, hashimoto=None):
+    """Dimension-based square cores; auxiliary entries are (size, call count).
+
+    Hashimoto candidates use k=0 and 1 <= a <= floor(m/2), followed by
+    independent guessing on the resulting core. This does not search the
+    more general joint reduction/guessing parameters.
+    """
+    routes = [(m, "square" if n == m else "square slice", ())]
+    if q % 2 == 0:
+        drop = min(m - 1, max(0, n // m - 1))
+        if drop:
+            # With Thomae-Wolf enabled, omit the unreduced square slice.
+            routes = [(m-drop, "Thomae-Wolf", ())]
+    if hashimoto is not None and hashimoto != "auto":
+        if type(hashimoto) is not int or not 1 <= hashimoto <= m//2:
+            raise ValueError("Hashimoto reduction must be 'auto' or an integer in [1, s0//2]")
+        routes = []
+    candidates = range(1, m//2+1) if hashimoto == "auto" else (() if hashimoto is None else (hashimoto,))
+    for a in candidates:
+        if n >= max((a+1)*(m-a+1), a*m-(a-1)**2):
+            auxiliary = ((a, m-a+1),) + (((a-1, 1),) if a > 1 else ())
+            routes.append((m-a, "Hashimoto", auxiliary))
+    if not routes:
+        raise ValueError("the specified Hashimoto reduction is not admissible")
+    return routes
+
+
+def auxiliary_prices(auxiliary, omega, *, direct=False):
+    """Price independent auxiliary systems; each call includes its own learning."""
+    return tuple(logsum(
+        lg(calls) + (logsum((batch.narrow() if narrow else batch).log_ops(omega)
+                            for batch in square_batches(n)[2]) if direct else
+                     logsum(square_prices(n, omega, narrow)))
+        for n, calls in auxiliary) for narrow in (False, True))
+
+
+def remaining_budget(total, overhead):
+    """Log2 budget after fixed auxiliary costs, rounded outward for pruning."""
+    if total == inf:
+        return inf
+    # Leave a margin before subtracting nearly equal costs. It only admits
+    # extra candidates; final winner comparisons still use the full prices.
+    total += 1e-10
+    if overhead == -inf:
+        return total
+    if overhead >= total:
+        return -inf
+    return total + log2(-expm1((overhead-total)*0.6931471805599453))
+
+
+def estimate(q, n0, s0, omega, *, paper_only=False, hashimoto=None,
+             partition=None, linearizations=None,
+             guesses=None, shared_trace=False):
     """Return Upper and matched Lower costs in log2 field operations and gates."""
     if any(type(value) is not int for value in (q, n0, s0)):
         raise ValueError("q, n0 and s0 must be integers")
@@ -1480,27 +1666,48 @@ def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
     if not isinstance(omega, (int, float)) or not 2 <= omega <= 3 or not isfinite(omega):
         raise ValueError("omega must lie in [2, 3]")
 
-    default = ("generic", "square" if n0 == s0 else "square slice")
-    name, reduction = default if generic else PRESETS.get((q, n0, s0), default)
-    if generic and paper_only:
-        raise ValueError("choose either a generic slice or the paper-only search")
+    custom = hashimoto is not None or partition is not None or linearizations is not None or guesses is not None or shared_trace
+    if paper_only and custom:
+        raise ValueError("paper verification uses fixed settings; custom route options are not allowed")
+    if guesses is not None and (type(guesses) is not int or guesses < 0):
+        raise ValueError("guesses must be a nonnegative integer")
+    if partition is None and linearizations is not None:
+        raise ValueError("--linearizations requires --partition")
+    if partition is not None:
+        if hashimoto is not None or guesses is not None:
+            raise ValueError("an explicit partition cannot be combined with Hashimoto or guesses")
+        partition = tuple(partition)
+        linearizations = tuple(linearizations) if linearizations is not None else (0,)*(len(partition)-1)
+        if (len(partition) < 2 or any(type(v) is not int for v in (*partition, *linearizations))
+                or not admissible(n0, s0, partition, linearizations)):
+            raise ValueError("the specified partition and linearizations are not admissible")
+        if shared_trace and (s0-sum(partition) != 1 or partition[0]-linearizations[0] < 2):
+            raise ValueError("a shared terminal requires one outer guess and at least two residual variables")
+    else:
+        if shared_trace:
+            if guesses not in (None, 1):
+                raise ValueError("shared traces require exactly one guess")
+            guesses = 1
+
+    name, reduction = None, "square" if n0 == s0 else "square slice"
     core = s0
-    if reduction == "Thomae-Wolf":
-        core = s0 - 1
-    elif reduction == "Hashimoto":
-        drop = max(a for a in range(1, s0 // 2 + 1)
-                   if n0 >= max((a + 1) * (s0 - a + 1), a * s0 - (a - 1)**2))
-        core = s0 - drop
-    published = name in CORE_GUESSES or name in PARTITIONS
-    if paper_only and not published:
-        raise ValueError("these dimensions have no row in the current application tables")
+    if paper_only:
+        name, reduction = PRESETS.get((q, n0, s0), (None, reduction))
+        if name not in CORE_GUESSES and name not in PARTITIONS:
+            raise ValueError("these dimensions have no row in the current application tables")
+        if reduction == "Thomae-Wolf":
+            core = s0 - 1
+        elif reduction == "Hashimoto":
+            drop = max(a for a in range(1, s0//2+1)
+                       if n0 >= max((a+1)*(s0-a+1), a*s0-(a-1)**2))
+            core = s0 - drop
     prime = next((d for d in range(2, isqrt(q)+1) if q % d == 0), q)
     gates = lg(2*lg(q)**2 + lg(q))
     methods = {}
-    skipped = {}
+    core_orders = {}
     survey = None
 
-    def record(eq, costs, guesses, paper=False, **details):
+    def record(eq, costs, guesses, paper=False, *, route_order=None, **details):
         nonlocal survey
         full, narrow = costs
         row = dict(equation=eq, log2_field_ops=full, log2_gate_equivalents=full+gates,
@@ -1510,11 +1717,15 @@ def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
                    guesses=guesses, k_out=guesses, **details)
         if paper:
             survey = row
-        if eq not in methods or full < methods[eq]["log2_field_ops"]:
+        if (eq not in methods or full < methods[eq]["log2_field_ops"] or
+                (route_order is not None and full == methods[eq]["log2_field_ops"]
+                 and route_order < core_orders[eq])):
             methods[eq] = row
+            if route_order is not None:
+                core_orders[eq] = route_order
 
     @lru_cache(None)
-    def core_price(k, shared=False):
+    def core_price(core, k, shared=False):
         if not k:
             return [logsum(square_prices(core, omega, mode)) for mode in (False, True)]
         r = core-k
@@ -1526,14 +1737,14 @@ def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
 
     # The main QR-UOV V row uses a shared terminal partition; the two
     # appendix exponent groups retain their fixed Hashimoto-core route.
-    main_qr_partition = name == "QR-UOV V" and omega not in (2.37, 2.25)
-    if name in CORE_GUESSES and not main_qr_partition:
+    main_qr_partition = paper_only and name == "QR-UOV V" and omega not in (2.37, 2.25)
+    if paper_only and name in CORE_GUESSES and not main_qr_partition:
         k = CORE_GUESSES[name]
         if omega in (2.37, 2.25):
             k = int(name != "uov-Ip")
         shared = k == 1 and not name.startswith("MQOM")
         eq = "5.3" if shared else ("5.2" if k else "5.1")
-        record(eq, core_price(k, shared), k, paper=True, core=core)
+        record(eq, core_price(core, k, shared), k, paper=True, core=core)
 
     def add_partition(a, b, *, paper=False, shared=False):
         # Preserve the best of each reported method, not just the global best.
@@ -1546,40 +1757,74 @@ def estimate(q, n0, s0, omega, *, generic=False, paper_only=False):
         record("5.4", prices, k, paper, partition=a, linearizations=b, residual=residual,
                full_quadratic_rank=dense, shared_terminal=shared)
 
-    fixed = PARTITIONS.get(name)
+    fixed = PARTITIONS.get(name) if paper_only else None
     if fixed:
         add_partition(*fixed, paper=True)
     if main_qr_partition:
         add_partition((101, 3), (0,), paper=True, shared=True)
-    if not paper_only:
-        record("5.1", core_price(0), 0, core=core)
-        (_, k), = hybrid(core, q, (omega,))
-        if k:
-            record("5.2", core_price(k), k, core=core)
-        if core >= 3:
-            record("5.3", core_price(1, shared=True), 1, core=core)
-        if n0 > s0:
-            _, allocation = best_two_block_xl(q,n0,s0)
-            if allocation:
-                a,t,b,_ = allocation
-                shape = ((a,t), (b,))
-                residual = a-b
-                equations = residual + s0-a-t
-                if N(residual, 2) < equations < comb(residual+2, 2):
-                    skipped["two-block candidate"] = "terminal dimensions outside both F4 budgets"
-                elif shape != fixed:
-                    add_partition(*shape)
-            for t in range(1,(s0-1)//2+1):
-                r = s0-1-t
-                if r >= 2 and admissible(n0,s0,(r,t),(0,)):
-                    add_partition((r,t),(0,),shared=True)
-    if fixed:
-        reduction = "partition" if paper_only else "partition and generic square slice"
-    if main_qr_partition:
-        reduction = "partition" if paper_only else "partition and Hashimoto"
+    if partition is not None:
+        add_partition(partition, linearizations, shared=shared_trace)
+        core, reduction = None, "specified partition"
+    if not paper_only and partition is None:
+        routes = [(i, *route, auxiliary_prices(route[2], omega))
+                  for i, route in enumerate(core_routes(q, n0, s0, hashimoto=hashimoto))]
+        if guesses is not None and any(guesses >= route[1] or (shared_trace and route[1] < 3) for route in routes):
+            raise ValueError("guesses must be smaller than every selected core; shared traces need a core of size at least three")
+        # A cheap proxy orders work only; no candidate is excluded by it.
+        routes.sort(key=lambda item: (logsum((omega*item[1], item[4][0])), item[0]))
+        completed_hybrids = {}
+        completed_shared = {}
+        for route_order, candidate_core, candidate_reduction, auxiliary, overhead in routes:
+            def limit_for(eq):
+                incumbent = methods.get(eq)
+                return remaining_budget(incumbent["log2_upper_field_ops"], overhead[0]) if incumbent else inf
+
+            def core_record(eq, k, prices):
+                prices = [logsum((price, extra)) for price, extra in zip(prices, overhead)]
+                record(eq, prices, k, route_order=route_order, core=candidate_core,
+                       reduction=candidate_reduction, auxiliary=auxiliary)
+
+            if guesses is not None:
+                eq = "5.3" if shared_trace else ("5.2" if guesses else "5.1")
+                core_record(eq, guesses, core_price(candidate_core, guesses, shared_trace))
+                continue
+
+            limit = limit_for("5.1")
+            if limit == inf or square_schur_floor(candidate_core,omega) <= limit+1e-10:
+                prices = bounded_square_prices(candidate_core,omega,limit)
+                if prices is not None:
+                    core_record("5.1", 0, prices)
+            limit = limit_for("5.2")
+            result = completed_hybrids.get(candidate_core)
+            if result is None and limit != -inf:
+                result, = hybrid_search(candidate_core, q, (omega,), (limit,))
+                if result is not None:
+                    completed_hybrids[candidate_core] = result
+            if result is not None:
+                bits, k = result
+                if k and bits <= limit:
+                    core_record("5.2", k, core_price(candidate_core, k))
+            if candidate_core >= 3:
+                limit = limit_for("5.3")
+                prices = completed_shared.get(candidate_core)
+                if prices is None and limit != -inf:
+                    prices = shared_cost(q, candidate_core-1, prime, omega,
+                                         cost_limit=None if limit == inf else limit)
+                    if prices is not None:
+                        completed_shared[candidate_core] = prices
+                if prices is not None and prices[0] <= limit:
+                    core_record("5.3", 1, prices)
+        # Keep summary and cross-method ties independent of search order.
+        methods = dict(sorted(methods.items()))
+        # The direct comparison uses the same reduction as learning/replay.
+        reference = methods.get("5.1", min(methods.values(), key=lambda row: row["log2_field_ops"]))
+        core = reference["core"]
+        reduction = reference["reduction"]
+    if fixed or main_qr_partition:
+        reduction = "partition"
     best = min(methods.values(), key=lambda row: row["log2_field_ops"])
     return dict(q=q, n0=n0, s0=s0, omega=omega, preset=name, reduction=reduction,
-                core=None if (fixed or main_qr_partition) and paper_only else core, methods=methods, skipped=skipped,
+                core=None if (fixed or main_qr_partition) and paper_only else core, methods=methods,
                 best=best, survey_best=survey)
 
 
@@ -1609,8 +1854,9 @@ def route_diagnostics(report, route):
     def add(name, rows, calls=0):
         stages.append(dict(name=name, rows=[row for row in rows if row['cost'] != -inf], calls=calls))
 
-    def square(n, calls=0, name="square"):
-        for label, batches, repeat in zip(("learning", "replay"), phases(n), (0, calls)):
+    def square(n, calls=0, name="square", independent=False):
+        repeats = (calls if independent else 0, calls)
+        for label, batches, repeat in zip(("learning", "replay"), phases(n), repeats):
             add(f"{name} n={n} {label}", [
                 matrix_record("input" if b.degree == 2 else "opening", b.degree,
                               b.columns, b.reducers, b.rows, b.log_ops(w)) for b in batches], repeat)
@@ -1641,6 +1887,14 @@ def route_diagnostics(report, route):
             add("exceptional WXL fallback", [matrix_record("WXL cost", None, 0, 0, 0, fallback)])
 
     eq = route['equation']
+    for n, calls in route.get('auxiliary', ()):
+        if eq == "direct":
+            add(f"reduction auxiliary n={n} direct", [
+                matrix_record("input" if b.degree == 2 else "opening", b.degree,
+                              b.columns, b.reducers, b.rows, b.log_ops(w))
+                for b in square_batches(n)[2]], lg(calls))
+        else:
+            square(n, lg(calls), "reduction auxiliary", independent=True)
     if eq == "direct":
         n = route['core']
         add(f"direct affine n={n}", [
@@ -1734,6 +1988,59 @@ def print_diagnostics(report, route, verbosity):
     print(f"  Ledger total: {total:.4f} log2 field operations (matches Upper).")
 
 
+def list_paper_cases():
+    print(f"{'ID':>3}  {'Paper case':14} {'n0':>5} {'s0':>5} {'q':>5}")
+    for number, case in PAPER_CASES.items():
+        print(f"{number:3d}  {case.name:14} {case.n0:5d} {case.s0:5d} {case.q:5d}")
+
+
+def check_paper_cases(ids=None, verbosity=1):
+    """Check the printed main-table F4 values and guesses at omega=2.81."""
+    selected = list(dict.fromkeys(ids or PAPER_CASES))
+    passed = 0
+    if verbosity:
+        print("Paper results at omega=2.81; log2 field operations (gate equivalents in parentheses).")
+        print(f"{'ID':>3}  {'Paper case':14} {'Lower':>21} {'Upper':>21} {'k_out':>5}")
+    for number in selected:
+        case = PAPER_CASES[number]
+        report = estimate(case.q, case.n0, case.s0, 2.81, paper_only=True)
+        row = report['survey_best']
+        # The paper prints gate-equivalent logarithms to two decimal places.
+        matches = (abs(row['log2_lower_gate_equivalents']-case.lower_gates) <= 0.005+1e-10
+                   and abs(row['log2_upper_gate_equivalents']-case.upper_gates) <= 0.005+1e-10
+                   and row['k_out'] == case.guesses)
+        passed += matches
+        if verbosity:
+            lower = f"{row['log2_lower_field_ops']:.4f} ({row['log2_lower_gate_equivalents']:.2f})"
+            upper = f"{row['log2_upper_field_ops']:.4f} ({row['log2_upper_gate_equivalents']:.2f})"
+            print(f"{number:3d}  {case.name:14} {lower:>21} {upper:>21} {row['k_out']:5d}", flush=True)
+        else:
+            print(f"{number:3d}  {case.name:14} Upper: 2^{row['log2_upper_field_ops']:.4f} field operations "
+                  f"(2^{row['log2_upper_gate_equivalents']:.4f} gate equivalents)", flush=True)
+        if not matches:
+            print(f"     Paper mismatch; expected log2 gate equivalents: Lower={case.lower_gates:.2f}, "
+                  f"Upper={case.upper_gates:.2f}, k_out={case.guesses}.")
+        if verbosity >= 2:
+            print_diagnostics(report,row,verbosity)
+    return passed == len(selected)
+
+
+def comma_integers(value):
+    try:
+        return tuple(int(item) for item in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected comma-separated integers") from exc
+
+
+def hashimoto_parameter(value):
+    if value == "auto":
+        return value
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected 'auto' or an integer reduction") from exc
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1745,12 +2052,29 @@ def main():
                         help="linear algebra exponent in [2, 3] (default: 2.81)")
     parser.add_argument("-v", "--verbosity", type=int, choices=range(4), default=1,
                         help="0: final Upper only; 1: summary (default); 2: peaks and batch dimensions; 3: batch costs")
-    scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--generic", action="store_true",
-                        help="use generic slicing even when dimensions match a survey preset")
-    scope.add_argument("--paper-only", action="store_true",
-                       help="price the application-table route for these dimensions")
+    parser.add_argument("--hashimoto", type=hashimoto_parameter, metavar="A|auto",
+                        help="select reduction A, or search admissible Hashimoto cores alongside the baseline")
+    parser.add_argument("--partition", type=comma_integers, metavar="A0,A1,...", help="price only this block configuration")
+    parser.add_argument("--linearizations", type=comma_integers, metavar="B0,B1,...", help="partition linearizations (default: all zero)")
+    parser.add_argument("--guesses", type=int, metavar="K", help="use a fixed core guess count instead of searching")
+    parser.add_argument("--shared-trace", action="store_true", help="use one-guess shared traces on the core or explicit partition terminal")
+    paper = parser.add_mutually_exclusive_group()
+    paper.add_argument("--list-paper", action="store_true", help="list numbered main-table cases")
+    paper.add_argument("--check-paper", nargs="*", type=int, choices=tuple(PAPER_CASES), metavar="ID",
+                       help="verify main-table F4 results at omega=2.81; no IDs means all cases")
     args = parser.parse_args()
+    route_options = dict(hashimoto=args.hashimoto,
+                         partition=args.partition, linearizations=args.linearizations,
+                         guesses=args.guesses, shared_trace=args.shared_trace)
+    if args.list_paper or args.check_paper is not None:
+        if any(value is not None and value is not False for value in route_options.values()):
+            parser.error("paper commands use fixed settings; custom route options are not allowed")
+        if any(getattr(args,name) is not None for name in ("n0","s0","q","omega")):
+            parser.error("paper case IDs replace the positional dimensions and exponent")
+        if args.list_paper:
+            list_paper_cases()
+            return
+        raise SystemExit(0 if check_paper_cases(args.check_paper,args.verbosity) else 1)
     if args.n0 is None:
         parser.print_help()
         return
@@ -1762,8 +2086,7 @@ def main():
     if defaults and args.verbosity:
         print("Using defaults: " + ", ".join(defaults), flush=True)
     try:
-        report = estimate(args.q, args.n0, args.s0, args.omega, generic=args.generic,
-                          paper_only=args.paper_only)
+        report = estimate(args.q, args.n0, args.s0, args.omega, **route_options)
     except ValueError as exc:
         parser.error(str(exc))
     if args.verbosity == 0:
@@ -1772,8 +2095,10 @@ def main():
               f"(2^{best['log2_upper_gate_equivalents']:.4f} gate equivalents)")
         return
     print(f"q={args.q}  n0={args.n0}  s0={args.s0}  omega={args.omega:g}")
-    print(f"Preset: {report['preset']} | reduction: {report['reduction']}"
-          + (f" | square core: {report['core']}" if report["core"] else ""))
+    if report["core"] is not None:
+        print(f"Square baseline: {report['reduction']} | core: {report['core']}")
+    else:
+        print("Route: specified partition")
     print("Gate equivalents per field operation: 2*(log2 q)^2 + log2 q.")
     if "square slice" in report["reduction"]:
         print("Square-core pricing assumes one successful specialization of the surplus variables.")
@@ -1794,13 +2119,10 @@ def main():
         show(comparison)
     for eq in sorted(report["methods"]):
         show(report["methods"][eq])
-    for candidate, reason in report["skipped"].items():
-        print(f"Skipped {candidate}: {reason}.")
-    if not args.paper_only:
-        best = report["best"]
-        print(f"Lowest Upper estimate among explored routes: {method_label(best)}, "
-              f"2^{best['log2_upper_field_ops']:.4f} field operations "
-              f"(2^{best['log2_upper_gate_equivalents']:.4f} gate equivalents).")
+    best = report["best"]
+    print(f"Lowest Upper estimate among explored routes: {method_label(best)}, "
+          f"2^{best['log2_upper_field_ops']:.4f} field operations "
+          f"(2^{best['log2_upper_gate_equivalents']:.4f} gate equivalents).")
     if args.verbosity >= 2:
         if comparison is not None:
             print_diagnostics(report, comparison, args.verbosity)
