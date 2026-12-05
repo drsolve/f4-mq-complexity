@@ -2,13 +2,7 @@ name: Lean proofs
 
 on:
   push:
-    paths:
-      - 'lean/**'
-      - '.github/workflows/lean.yml'
   pull_request:
-    paths:
-      - 'lean/**'
-      - '.github/workflows/lean.yml'
   workflow_dispatch:
 
 permissions:
