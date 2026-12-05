@@ -1790,12 +1790,10 @@ def main():
             print("       Assumes full quadratic column rank on every assignment.")
 
     comparison = direct_comparison(report)
+    if comparison is not None:
+        show(comparison)
     for eq in sorted(report["methods"]):
         show(report["methods"][eq])
-        if eq == "5.1" and comparison is not None:
-            show(comparison)
-    if comparison is not None and "5.1" not in report["methods"]:
-        show(comparison)
     for candidate, reason in report["skipped"].items():
         print(f"Skipped {candidate}: {reason}.")
     if not args.paper_only:
@@ -1804,9 +1802,9 @@ def main():
               f"2^{best['log2_upper_field_ops']:.4f} field operations "
               f"(2^{best['log2_upper_gate_equivalents']:.4f} gate equivalents).")
     if args.verbosity >= 2:
-        print_diagnostics(report, report['best'], args.verbosity)
         if comparison is not None:
             print_diagnostics(report, comparison, args.verbosity)
+        print_diagnostics(report, report['best'], args.verbosity)
 
 
 if __name__ == "__main__":

@@ -70,9 +70,8 @@ lake build
 ```
 
 The [Lean proofs workflow](.github/workflows/lean.yml) builds `F4Proofs`,
-`F4Support` and `SquareMQ` on pushes and pull requests that change Lean
-sources, the toolchain, Lake configuration, the dependency lockfile, or the
-workflow itself. It uses the pinned toolchain, downloads the Mathlib cache,
+`F4Support` and `SquareMQ` on pushes and pull requests that change any file
+under `lean/` or the workflow itself. It uses the pinned toolchain, downloads the Mathlib cache,
 and reuses GitHub build caches. It can also be run manually from the
 repository's Actions tab. Python-only changes do not trigger this workflow.
 

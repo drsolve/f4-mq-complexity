@@ -3,17 +3,11 @@ name: Lean proofs
 on:
   push:
     paths:
-      - 'lean/**/*.lean'
-      - 'lean/lean-toolchain'
-      - 'lean/lakefile.*'
-      - 'lean/lake-manifest.json'
+      - 'lean/**'
       - '.github/workflows/lean.yml'
   pull_request:
     paths:
-      - 'lean/**/*.lean'
-      - 'lean/lean-toolchain'
-      - 'lean/lakefile.*'
-      - 'lean/lake-manifest.json'
+      - 'lean/**'
       - '.github/workflows/lean.yml'
   workflow_dispatch:
 
